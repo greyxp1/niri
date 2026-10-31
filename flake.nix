@@ -240,6 +240,9 @@
         }
       );
 
+      nixosModules.niri = import ./nix/nixos-module.nix { inherit self; };
+      nixosModules.default = self.nixosModules.niri;
+
       overlays.default = final: _: {
         niri = final.callPackage niri-package { };
       };
