@@ -1,21 +1,26 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
-use std::{env, io, thread};
+use std::task::Poll;
+use std::{env, fs, io, thread};
 
 use anyhow::{bail, Context};
 use atomic::Atomic;
-use futures_util::AsyncWriteExt;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{select_biased, AsyncReadExt, AsyncWriteExt, FutureExt as _, StreamExt as _};
 use libc::{getrlimit, rlim_t, rlimit, setrlimit, RLIMIT_NOFILE};
 use niri_config::Environment;
 use smithay::reexports::rustix;
 use smithay::wayland::xdg_activation::XdgActivationToken;
 
+use crate::utils::agent_audio::AgentAudio;
 use crate::utils::expand_home;
 
 pub static REMOVE_ENV_RUST_BACKTRACE: AtomicBool = AtomicBool::new(false);
@@ -26,37 +31,135 @@ pub static CHILD_DISPLAY: RwLock<Option<String>> = RwLock::new(None);
 static ORIGINAL_NOFILE_RLIMIT_CUR: Atomic<rlim_t> = Atomic::new(0);
 static ORIGINAL_NOFILE_RLIMIT_MAX: Atomic<rlim_t> = Atomic::new(0);
 
-type Message = (Vec<String>, Option<XdgActivationToken>);
-pub struct Spawner(async_channel::Sender<Message>);
+pub struct TrackedAgentSpawn {
+    pub child: async_process::Child,
+    /// Closed once every process holding the output has exited.
+    pub output_done: async_channel::Receiver<()>,
+}
+
+/// Agent application output is dropped and started over at this size.
+const MAX_AGENT_LOG: usize = 16 * 1024 * 1024;
+
+/// Output of an agent launch. Its processes are in the scope `{id}.scope`.
+pub fn agent_log_path(id: &str) -> PathBuf {
+    env::temp_dir().join(format!("{id}.log"))
+}
+
+enum Message {
+    Spawn(Vec<String>, Option<XdgActivationToken>),
+    SpawnAgent {
+        id: String,
+        command: Vec<String>,
+        cwd: String,
+        token: XdgActivationToken,
+        wayland_display: Option<OsString>,
+        reply: async_channel::Sender<io::Result<TrackedAgentSpawn>>,
+    },
+    StopAgents(Vec<String>),
+}
+
+pub struct Spawner {
+    sender: async_channel::Sender<Message>,
+    thread: Option<thread::JoinHandle<()>>,
+}
 
 impl Spawner {
     pub fn new() -> Spawner {
         let (sender, receiver) = async_channel::unbounded::<Message>();
 
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("Command Spawner".to_owned())
             .spawn(move || {
                 async_io::block_on(async {
-                    let mut spawnserver = prepare_spawnserver();
-                    while let Ok((command, token)) = receiver.recv().await {
-                        let Some((command, args)) = command.split_first() else {
-                            continue;
-                        };
-                        let spawnee = prepare_command(command, args, token);
-
-                        let server = spawnserver.take();
-                        if let Some(server) = server {
-                            spawn_in_spawnserver(server, spawnee).await
+                    let mut spawnserver = prepare_spawnserver(None);
+                    let mut background = FuturesUnordered::new();
+                    let mut agent_audio = AgentAudio::new();
+                    loop {
+                        let msg = if background.is_empty() {
+                            match receiver.recv().await {
+                                Ok(msg) => msg,
+                                Err(_) => break,
+                            }
                         } else {
-                            just_spawn(spawnee)
+                            select_biased! {
+                                res = receiver.recv().fuse() => match res {
+                                    Ok(msg) => msg,
+                                    Err(_) => break,
+                                },
+                                _ = background.next().fuse() => continue,
+                            }
                         };
-                        spawnserver = prepare_spawnserver();
+                        match msg {
+                            Message::Spawn(command, token) => {
+                                let Some((command, args)) = command.split_first() else {
+                                    continue;
+                                };
+                                let spawnee = prepare_command(command, args, token);
+
+                                let server = spawnserver.take();
+                                if let Some(server) = server {
+                                    spawn_in_spawnserver(server, spawnee).await
+                                } else {
+                                    just_spawn(spawnee)
+                                };
+                                spawnserver = prepare_spawnserver(None);
+                            }
+                            Message::StopAgents(ids) => {
+                                background.push(stop_agents(ids).boxed_local());
+                            }
+                            Message::SpawnAgent {
+                                id,
+                                command,
+                                cwd,
+                                token,
+                                wayland_display,
+                                reply,
+                            } => {
+                                let Some((program, args)) = command.split_first() else {
+                                    continue;
+                                };
+                                let mut spawnee = prepare_agent_command(
+                                    program,
+                                    args,
+                                    token,
+                                    wayland_display.as_deref(),
+                                );
+                                spawnee
+                                    .envs(agent_audio.environment())
+                                    .env("PWD", &cwd)
+                                    .current_dir(&cwd)
+                                    .stderr(Stdio::piped());
+                                let spawned =
+                                    if let Some(server) = prepare_spawnserver(Some((&id, &cwd))) {
+                                        spawn_in_spawnserver_result(server, spawnee).await
+                                    } else {
+                                        spawnee.spawn()
+                                    };
+                                let result = spawned.map(|mut child| {
+                                    let (done_tx, output_done) = async_channel::bounded(1);
+                                    if let Some(output) = child.stderr.take() {
+                                        background.push(
+                                            async move {
+                                                log_agent_output(output, &id).await;
+                                                drop(done_tx);
+                                            }
+                                            .boxed_local(),
+                                        );
+                                    }
+                                    TrackedAgentSpawn { child, output_done }
+                                });
+                                let _ = reply.send_blocking(result);
+                            }
+                        }
                     }
                 });
             })
             .unwrap();
 
-        Self(sender)
+        Self {
+            sender,
+            thread: Some(thread),
+        }
     }
 
     /// Spawns the command to run independently of the compositor.
@@ -67,8 +170,43 @@ impl Spawner {
             return;
         }
 
-        if let Err(err) = self.0.send_blocking((command, token)) {
+        if let Err(err) = self.sender.send_blocking(Message::Spawn(command, token)) {
             warn!("error sending command to the spawning thread: {err:?}");
+        }
+    }
+
+    /// Spawns an agent command with tracked exit and logged output, optionally on a dedicated
+    /// Wayland socket.
+    pub fn spawn_agent(
+        &self,
+        id: String,
+        command: Vec<String>,
+        cwd: String,
+        token: XdgActivationToken,
+        wayland_display: Option<OsString>,
+    ) -> async_channel::Receiver<io::Result<TrackedAgentSpawn>> {
+        let _span = tracy_client::span!();
+        let (tx, rx) = async_channel::bounded(1);
+        if let Err(err) = self.sender.send_blocking(Message::SpawnAgent {
+            id,
+            command,
+            cwd,
+            token,
+            wayland_display,
+            reply: tx,
+        }) {
+            warn!("error sending agent command to the spawning thread: {err:?}");
+        }
+        rx
+    }
+
+    /// Stops the processes of agent launches.
+    pub fn stop_agents(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(err) = self.sender.send_blocking(Message::StopAgents(ids)) {
+            warn!("error sending agent stop to the spawning thread: {err:?}");
         }
     }
 
@@ -80,6 +218,59 @@ impl Spawner {
     /// - https://github.com/hyprwm/Hyprland/blob/1ac1ff457ab8ef1ae6a8f2ab17ee7965adfa729f/src/managers/KeybindManager.cpp#L987
     pub fn spawn_sh(&self, command: String, token: Option<XdgActivationToken>) {
         self.spawn(vec![String::from("sh"), String::from("-c"), command], token);
+    }
+}
+
+impl Drop for Spawner {
+    fn drop(&mut self) {
+        // Let the thread clean up the agent audio server before the process exits.
+        self.sender.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn log_agent_output(mut output: async_process::ChildStderr, id: &str) {
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(agent_log_path(id))
+        .inspect_err(|err| warn!("error creating agent log: {err:?}"))
+        .ok();
+    let mut written = 0;
+    let mut chunk = [0u8; 4096];
+    // Keep reading without a log so the application does not block on a full pipe.
+    while let Ok(n @ 1..) = output.read(&mut chunk).await {
+        if let Some(log) = &mut log {
+            written += n;
+            if written > MAX_AGENT_LOG {
+                let _ = log.set_len(0);
+                written = n;
+            }
+            let _ = log.write_all(&chunk[..n]);
+        }
+        // A busy application never makes the read wait, which would starve other spawns.
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+#[cfg_attr(not(feature = "systemd"), allow(unused_variables))]
+async fn stop_agents(ids: Vec<String>) {
+    #[cfg(feature = "systemd")]
+    if super::IS_SYSTEMD_SERVICE.load(Ordering::Relaxed) {
+        if let Err(err) = systemd::stop_scopes(&ids).await {
+            warn!("error stopping agent applications: {err:?}");
+        }
     }
 }
 
@@ -209,11 +400,40 @@ fn prepare_command(
     process
 }
 
+pub fn prepare_agent_command(
+    command: impl AsRef<OsStr>,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    token: XdgActivationToken,
+    wayland_display: Option<&OsStr>,
+) -> async_process::Command {
+    let mut process = prepare_command(command, args, Some(token));
+    process
+        .env("NIRI_AGENT_LAUNCH", "1")
+        .env("NO_AT_BRIDGE", "0")
+        .env("GTK_A11Y", "atspi")
+        .env("ACCESSIBILITY_ENABLED", "1");
+    if let Some(display) = wayland_display {
+        // Force Wayland in workspace mode so X11 fallbacks cannot escape to the user's workspace.
+        process
+            .env_remove("DISPLAY")
+            .env("WAYLAND_DISPLAY", display)
+            .env("GDK_BACKEND", "wayland")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
+            .env("SDL_VIDEODRIVER", "wayland");
+    }
+    process
+}
+
 pub fn run_spawnserver() -> anyhow::Result<()> {
-    let mut limits = env::args().skip(1).map(|arg| arg.parse::<rlim_t>());
-    let (Some(Ok(cur)), Some(Ok(max))) = (limits.next(), limits.next()) else {
+    let mut args = env::args().skip(1);
+    let (Some(Ok(cur)), Some(Ok(max))) = (
+        args.next().map(|arg| arg.parse::<rlim_t>()),
+        args.next().map(|arg| arg.parse::<rlim_t>()),
+    ) else {
         bail!("usage: niri-spawnserver <nofile_rlim_cur> <nofile_rlim_max>");
     };
+    let agent_id = args.next();
     ORIGINAL_NOFILE_RLIMIT_CUR.store(cur, Ordering::Relaxed);
     ORIGINAL_NOFILE_RLIMIT_MAX.store(max, Ordering::Relaxed);
     restore_nofile_rlimit();
@@ -227,7 +447,7 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
                     async_io::Timer::after(std::time::Duration::from_secs(5)).await;
                     bail!("timed out");
                 });
-                let scope = std::pin::pin!(systemd::scope_self(None));
+                let scope = std::pin::pin!(systemd::scope_self(agent_id.as_deref()));
                 let future = futures_util::future::select(scope, timeout);
                 if let Err(err) = future.await.factor_first().0 {
                     eprintln!("spawnserver could not put itself into scope: {err:?}")
@@ -288,20 +508,29 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
         }
 
         command.stdin(Stdio::null());
-        command.stdout(Stdio::null());
-        // SUBTLE: The following will close `stderr` descriptor before the exec, so we make a
-        // CLOEXEC copy of it and will restore stderr if exec fails so we can print out the error.
-        command.stderr(Stdio::null());
-        let stderr = io::stderr().as_fd().try_clone_to_owned()?;
+        let saved_stderr = if agent_id.is_some() {
+            command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+            None
+        } else {
+            // SUBTLE: The following will close `stderr` descriptor before the exec, so we make a
+            // CLOEXEC copy of it and will restore stderr if exec fails so we can print out the
+            // error.
+            command.stdout(Stdio::null());
+            command.stderr(Stdio::null());
+            Some(io::stderr().as_fd().try_clone_to_owned()?)
+        };
 
         let exec_err = Err(command.exec());
 
-        unsafe { libc::dup2(stderr.as_raw_fd(), io::stderr().as_raw_fd()) };
+        if let Some(stderr) = saved_stderr {
+            unsafe { libc::dup2(stderr.as_raw_fd(), io::stderr().as_raw_fd()) };
+        }
         exec_err.context(format!("could not spawn {arg0:?}"))
     })
 }
 
-fn prepare_spawnserver() -> Option<async_process::Child> {
+/// An agent spawnserver gets the launch ID and working directory, and pipes the output.
+fn prepare_spawnserver(agent: Option<(&str, &str)>) -> Option<async_process::Child> {
     let _span = tracy_client::span!();
 
     let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
@@ -314,12 +543,19 @@ fn prepare_spawnserver() -> Option<async_process::Child> {
     let limit_args = [&ORIGINAL_NOFILE_RLIMIT_CUR, &ORIGINAL_NOFILE_RLIMIT_MAX]
         .map(|limit| limit.load(Ordering::SeqCst).to_string());
     spawnserver.args(limit_args);
+    if let Some((id, cwd)) = agent {
+        spawnserver.arg(id).current_dir(cwd);
+    }
 
     let mut spawnserver = async_process::Command::from(spawnserver);
     spawnserver.stdin(Stdio::piped());
     spawnserver.stdout(Stdio::null());
     // exec errors output by spawnserver.
-    spawnserver.stderr(Stdio::inherit());
+    spawnserver.stderr(if agent.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    });
 
     match spawnserver.spawn() {
         Ok(server) => Some(server),
@@ -332,9 +568,16 @@ fn prepare_spawnserver() -> Option<async_process::Child> {
 
 /// Send a command to the spawnserver to spawn.
 async fn spawn_in_spawnserver(
-    mut spawnserver: async_process::Child,
+    spawnserver: async_process::Child,
     command: async_process::Command,
 ) -> Option<async_process::Child> {
+    spawn_in_spawnserver_result(spawnserver, command).await.ok()
+}
+
+async fn spawn_in_spawnserver_result(
+    mut spawnserver: async_process::Child,
+    mut command: async_process::Command,
+) -> io::Result<async_process::Child> {
     let mut buf = Vec::with_capacity(4096);
 
     let args = command.get_args();
@@ -371,17 +614,17 @@ async fn spawn_in_spawnserver(
         let Some(mut stdin) = spawnserver.stdin.take() else {
             // This should be unreachable, but we have a reasonable fallback to try.
             let _ = spawnserver.kill();
-            return just_spawn(command);
+            return command.spawn();
         };
         let Ok(_) = stdin.write_all(&buf).await else {
             // Likely reason for a failure here is that spawnserver crashed or got killed.
             let _ = spawnserver.kill();
-            return just_spawn(command);
+            return command.spawn();
         };
         drop(stdin); // spawnserver may proceed to exec
     }
 
-    Some(spawnserver)
+    Ok(spawnserver)
 }
 
 pub fn set_cloexec(fd: impl AsFd) -> rustix::io::Result<()> {
@@ -440,11 +683,10 @@ mod systemd {
     /// from bringing down the compositor together with a misbehaving client.
     async fn start_systemd_scope(
         proxy: &zbus::Proxy<'_>,
-        name: Option<&OsStr>,
+        scope_name: String,
         pid: u32,
     ) -> anyhow::Result<()> {
         use zbus::zvariant::{OwnedObjectPath, Value};
-        let scope_name = scope_name(name, pid);
         let mut signals = proxy
             .receive_signal_with_args("JobRemoved", &[(2, &scope_name)])
             .await
@@ -476,20 +718,38 @@ mod systemd {
         Ok(())
     }
 
-    pub(super) async fn scope_self(name: Option<&OsStr>) -> anyhow::Result<()> {
+    async fn manager() -> anyhow::Result<zbus::Proxy<'static>> {
         let conn = zbus::Connection::session()
             .await
             .context("error connecting to session bus")?;
-        let proxy = zbus::Proxy::new(
-            &conn,
+        zbus::Proxy::new_owned(
+            conn,
             "org.freedesktop.systemd1",
             "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager",
         )
         .await
-        .context("error creating a Proxy")?;
+        .context("error creating a Proxy")
+    }
 
-        start_systemd_scope(&proxy, name, std::process::id())
+    pub(super) async fn stop_scopes(ids: &[String]) -> anyhow::Result<()> {
+        let proxy = manager().await?;
+        for id in ids {
+            // The scope is already gone when its processes exited.
+            if let Err(err) = proxy
+                .call_method("StopUnit", &(format!("{id}.scope"), "replace"))
+                .await
+            {
+                debug!("could not stop {id}.scope: {err:?}");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn scope_self(agent_id: Option<&str>) -> anyhow::Result<()> {
+        let pid = std::process::id();
+        let name = agent_id.map_or_else(|| scope_name(None, pid), |id| format!("{id}.scope"));
+        start_systemd_scope(&manager().await?, name, pid)
             .await
             .context("could not start a scope")?;
 
