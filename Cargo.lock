@@ -2085,6 +2085,8 @@ dependencies = [
  "async-io",
  "async-process",
  "atomic",
+ "atspi",
+ "base64",
  "bitflags",
  "bytemuck",
  "calloop",
