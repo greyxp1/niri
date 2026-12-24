@@ -10,10 +10,11 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, remove_pre_commit_hook,
-    with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-    SurfaceAttributes,
+    with_states, Barrier, BufferAssignment, CompositorClientState, CompositorHandler,
+    CompositorState, SurfaceAttributes,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
+use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState};
 use smithay::wayland::shell::xdg::ToplevelCachedState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
@@ -60,6 +61,16 @@ impl CompositorHandler for State {
 
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
+
+        let fifo_barrier = with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<FifoBarrierCachedState>();
+            guard.current().barrier.take()
+        });
+        if let Some(barrier) = fifo_barrier {
+            self.niri
+                .unassigned_fifo_barriers
+                .push((surface.clone(), barrier));
+        }
 
         let mut root_surface = surface.clone();
         while let Some(parent) = get_parent(&root_surface) {
@@ -598,6 +609,10 @@ impl State {
         }
 
         let hook = add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            if let Some(barrier) = update_pending_fifo_barrier(surface) {
+                add_blocker(surface, barrier);
+            }
+
             let maybe_dmabuf = with_states(surface, |surface_data| {
                 surface_data
                     .cached_state
@@ -647,4 +662,23 @@ impl State {
             error!("tried to remove dmabuf pre-commit hook but there was none");
         }
     }
+}
+
+/// Updates the pending fifo barrier and returns the one that this commit must wait for, if any.
+pub fn update_pending_fifo_barrier(surface: &WlSurface) -> Option<Barrier> {
+    let barrier = with_states(surface, |states| {
+        let fifo = *states.cached_state.get::<FifoCachedState>().pending();
+        let mut guard = states.cached_state.get::<FifoBarrierCachedState>();
+        let pending = guard.pending();
+
+        // Take the previous barrier before setting a new one.
+        let barrier = fifo.wait_barrier.then(|| pending.barrier.take()).flatten();
+        if fifo.set_barrier {
+            pending.barrier = Some(Barrier::new(false));
+        }
+        barrier
+    });
+
+    // The protocol says to ignore the wait for synchronized subsurfaces.
+    barrier.filter(|barrier| !barrier.is_signaled() && !is_sync_subsurface(surface))
 }
