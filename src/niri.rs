@@ -77,11 +77,12 @@ use smithay::utils::{
 };
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
+    with_states, with_surface_tree_downward, Barrier, CompositorClientState, CompositorHandler,
     CompositorState, HookId, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::fifo::FifoManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
@@ -192,6 +193,7 @@ use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{self, CHILD_DISPLAY, CHILD_ENV};
+use crate::utils::transaction::Transaction;
 use crate::utils::vblank_throttle::VBlankThrottle;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
@@ -287,6 +289,13 @@ pub struct Niri {
     pub blocker_cleared_tx: Sender<Client>,
     pub blocker_cleared_rx: Receiver<Client>,
 
+    /// Fifo barriers from applied commits that aren't assigned to an output yet.
+    pub unassigned_fifo_barriers: Vec<(WlSurface, Barrier)>,
+    /// Transactions to hold until the fifo barrier clears.
+    ///
+    /// A commit waiting on a fifo barrier isn't ready, so its transaction must not complete yet.
+    pub fifo_transactions: Vec<(Barrier, Transaction)>,
+
     pub output_state: HashMap<Output, OutputState>,
 
     // When false, we're idling with monitors powered off.
@@ -359,6 +368,7 @@ pub struct Niri {
     pub popups: PopupManager,
     pub popup_grab: Option<PopupGrabState>,
     pub presentation_state: PresentationState,
+    pub fifo_manager_state: FifoManagerState,
     pub security_context_state: SecurityContextState,
     pub gamma_control_manager_state: GammaControlManagerState,
     pub activation_state: XdgActivationState,
@@ -566,6 +576,11 @@ pub struct OutputState {
     ///    would occur, based on the last presentation time and output refresh interval. Sequence
     ///    is incremented in that timer, before attempting a redraw or sending frame callbacks.
     pub frame_callback_sequence: u32,
+    /// Fifo barriers to clear when moving into the next refresh cycle.
+    ///
+    /// They are cleared at the same points where `frame_callback_sequence` is incremented, for the
+    /// same reasons. This includes barriers of invisible surfaces, so that they never get stuck.
+    pub fifo_barriers: Vec<(WlSurface, Barrier)>,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -903,6 +918,9 @@ impl State {
         // Handle commits for surfaces whose blockers cleared this cycle. This should happen before
         // layout.refresh() since this is where these surfaces handle commits.
         self.notify_blocker_cleared();
+
+        // Should be called after handling all commits, and before redrawing.
+        self.niri.assign_fifo_barriers();
 
         // These should be called periodically, before flushing the clients.
         self.niri.popups.cleanup();
@@ -2897,6 +2915,8 @@ impl Niri {
         );
         let presentation_state =
             PresentationState::new::<State>(&display_handle, Monotonic::ID as u32);
+        // Unmanaged because the wait needs to be coordinated with our transactions.
+        let fifo_manager_state = FifoManagerState::unmanaged::<State>(&display_handle);
         let security_context_state =
             SecurityContextState::new::<State, _>(&display_handle, client_is_unrestricted);
 
@@ -3054,6 +3074,12 @@ impl Niri {
                     // are powered off), then buffers start building up.
                     state.niri.cleanup_renderer_cache = true;
 
+                    // With no outputs, there are no refresh cycles to clear the fifo barriers.
+                    if state.niri.output_state.is_empty() {
+                        let barriers = mem::take(&mut state.niri.unassigned_fifo_barriers);
+                        state.niri.clear_fifo_barriers(barriers);
+                    }
+
                     // Keep this timer running at least once a second.
                     let secs = 1. / f64::max(throttle_fps, 1.);
                     TimeoutAction::ToDuration(Duration::from_secs_f64(secs))
@@ -3159,6 +3185,8 @@ impl Niri {
             dmabuf_pre_commit_hook: HashMap::new(),
             blocker_cleared_tx,
             blocker_cleared_rx,
+            unassigned_fifo_barriers: Vec::new(),
+            fifo_transactions: Vec::new(),
             monitors_active: true,
             cleanup_renderer_cache: false,
             is_lid_closed: false,
@@ -3219,6 +3247,7 @@ impl Niri {
             bind_repeat_timer: Option::default(),
             key_repeat,
             presentation_state,
+            fifo_manager_state,
             security_context_state,
             gamma_control_manager_state,
             activation_state,
@@ -3554,6 +3583,7 @@ impl Niri {
             last_drm_sequence: None,
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
+            fifo_barriers: Vec::new(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -3602,6 +3632,8 @@ impl Niri {
             RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
         }
+
+        self.clear_fifo_barriers(state.fifo_barriers);
 
         self.stop_casts_for_target(CastTarget::output(output));
         self.screencopy_state.remove_output(output);
@@ -5562,6 +5594,14 @@ impl Niri {
         // It will send frame callbacks if any surfaces wanted them.
         if res != RenderResult::Submitted {
             self.queue_estimated_vblank_timer(output.clone(), target_presentation_time);
+        } else {
+            let state = self.output_state.get_mut(output).unwrap();
+            let barriers = mem::take(&mut state.fifo_barriers);
+            if !barriers.is_empty() {
+                self.clear_fifo_barriers(barriers);
+                // We're past handling commits in this event loop iteration, so request another.
+                self.stop_signal.wakeup();
+            }
         }
 
         let is_locked = self.is_locked();
@@ -5727,12 +5767,62 @@ impl Niri {
             }
         }
 
-        if output_state.unfinished_animations_remain {
+        let unfinished_animations_remain = output_state.unfinished_animations_remain;
+        let barriers = mem::take(&mut output_state.fifo_barriers);
+        self.clear_fifo_barriers(barriers);
+
+        if unfinished_animations_remain {
             self.queue_redraw(&output);
         } else {
             let monitors_active = self.monitors_active && backend.is_active();
             self.send_frame_callbacks(&output, monitors_active);
         }
+    }
+
+    /// Assigns fifo barriers from newly applied commits to the outputs that will clear them.
+    fn assign_fifo_barriers(&mut self) {
+        // With no outputs, keep them until the frame callback timer or until an output appears.
+        if self.output_state.is_empty() {
+            return;
+        }
+
+        for (surface, barrier) in mem::take(&mut self.unassigned_fifo_barriers) {
+            let root = self.find_root_shell_surface(&surface);
+            let output = self.output_for_root(&root).cloned();
+            // Cursors and drag-and-drop icons don't belong to any output.
+            let output = output.or_else(|| {
+                with_states(&surface, |states| {
+                    surface_primary_scanout_output(&surface, states)
+                })
+                .filter(|output| self.output_exists(output))
+            });
+            // Any other output will do for surfaces that aren't shown anywhere.
+            let output = output.unwrap_or_else(|| self.output_state.keys().next().unwrap().clone());
+
+            let state = self.output_state.get_mut(&output).unwrap();
+            state.fifo_barriers.push((surface, barrier));
+
+            // Make sure that there will be a refresh cycle to clear the barrier.
+            self.queue_redraw(&output);
+        }
+    }
+
+    fn clear_fifo_barriers(&mut self, barriers: Vec<(WlSurface, Barrier)>) {
+        if barriers.is_empty() {
+            return;
+        }
+
+        for (surface, barrier) in barriers {
+            barrier.signal();
+
+            if let Some(client) = surface.client() {
+                self.blocker_cleared_tx.send(client).unwrap();
+            }
+        }
+
+        // Transactions can also complete by reaching the deadline.
+        self.fifo_transactions
+            .retain(|(barrier, transaction)| !barrier.is_signaled() && !transaction.is_completed());
     }
 
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {

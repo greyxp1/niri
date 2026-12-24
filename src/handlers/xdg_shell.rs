@@ -36,6 +36,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use tracing::field::Empty;
 
+use super::compositor::update_pending_fifo_barrier;
 use crate::input::move_grab::MoveGrab;
 use crate::input::resize_grab::ResizeGrab;
 use crate::input::{AnyStartData, DOUBLE_CLICK_TIME};
@@ -1583,6 +1584,11 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
         let span =
             trace_span!("toplevel pre-commit", surface = %surface.id(), serial = Empty).entered();
 
+        let fifo_barrier = update_pending_fifo_barrier(surface);
+        if let Some(barrier) = fifo_barrier.clone() {
+            add_blocker(surface, barrier);
+        }
+
         let Some((mapped, output)) = state.niri.layout.find_window_and_output_mut(surface) else {
             error!("pre-commit hook for mapped surfaces must be removed upon unmapping");
             return;
@@ -1644,6 +1650,14 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
                             );
                             add_blocker(surface, transaction.blocker());
                         }
+                    }
+
+                    // Likewise, delay completing the transaction until the fifo barrier clears.
+                    if let Some(barrier) = fifo_barrier {
+                        state
+                            .niri
+                            .fifo_transactions
+                            .push((barrier, transaction.clone()));
                     }
 
                     // Delay dropping (and completing) the transaction until the dmabuf is ready.
